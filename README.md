@@ -19,7 +19,8 @@ Quick overview
   - market_analysis.py — yfinance enrichment (price, high, low, RSI, percent change)
   - data_processing.py — deterministic 3‑step ranking (Top/Worst/Rising)
   - market_sentiment_analysis.py — orchestration + parallelization
-  - main.py — Flask API, caching and APScheduler cron jobs
+  - main.py — Flask API and caching
+  - scheduled_jobs.py — Vercel daily analysis schedule
   - gpt_processing.py — optional GPT JSON summarization for headline stocks
 
 Core pipeline (high level)
@@ -29,7 +30,7 @@ Core pipeline (high level)
 4. Enrich each ticker using yfinance (price, range, RSI, etc).
 5. Run the 3-step ranking algorithm to produce Top, Worst and Rising stocks.
 6. Optionally call GPT to produce a concise JSON analysis for each headline stock.
-7. Cache results to cached_analysis.json and expose via API endpoints.
+7. Cache results as JSON in Upstash Blob and expose via API endpoints.
 
 Reddit fetching & preprocessing (implementation notes)
 - Fetch behavior (sentiment_analysis.py):
@@ -64,9 +65,10 @@ The ranking algorithm (data_processing.py) — explainable 3-step filter
 API endpoints (main.py)
 - POST /api/home
   - request.type == "getgeneralanalysis"
-    - Returns cached analysis if present and fresh (<24h) otherwise triggers fresh analysis.
+    - Returns the latest shared Blob result, even if it is older than 24 hours.
+    - Returns 503 if no analysis has been stored yet.
   - request.type == "redogeneralanalysis"
-    - Force a fresh analysis and update cache (saved to cached_analysis.json).
+    - Force a fresh analysis and update the cache.
 - POST /api/playground
   - request.type == "getplaygroundgeneralanalysis"
     - Run general analysis with custom parameters (subreddits, limit, comment_limit, sort, time, period).
@@ -77,11 +79,23 @@ API endpoints (main.py)
   - Playground endpoints do not write to the global cache.
 
 Scheduler & caching
-- Cached file: `cached_analysis.json`.
-- APScheduler jobs:
-  - Cron job: daily at 12:00 PM US/Eastern → scheduled_analysis() → perform_general_analysis().
-  - Interval fallback: every 24 hours to guarantee at least one run per day.
-  - Startup job checks cache age and triggers update if outdated.
+- Vercel Schedules invokes `analysis.refresh_analysis` every day at midnight in
+  `America/New_York`, with up to 15 minutes of jitter on Hobby.
+- Deploy the project to production to register the schedule. In Vercel, open
+  Observability > Schedules and use Run Schedule to test it; check the execution
+  logs for analysis failures or a function timeout. The job has a five-minute limit.
+- Set `UPSTASH_BLOB_TOKEN` to the bucket token in Vercel's Production environment
+  before deploying. Keep the token secret and never commit it. The SDK supports
+  public or private buckets; a private bucket is recommended.
+- The scheduler writes `cached_analysis.json` to the bucket, and each home request
+  reads it from there. A failed refresh leaves the previous result available.
+  Every request uses a Blob read, which counts toward the bucket's quota.
+- After deploying, use Run Schedule to create the first result. Until it succeeds,
+  home requests return 503. Check the execution logs if the job fails.
+- For local development, set `UPSTASH_BLOB_TOKEN` in the environment or `.env` to
+  use the bucket. Without it, the app uses the local `cached_analysis.json` file.
+- Vercel uses Python 3.12; local development requires Python 3.11 or newer for
+  `vercel-schedules`.
 - Cached responses include "last_updated" timestamp.
 
 Quick examples

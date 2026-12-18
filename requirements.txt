@@ -1,5 +1,5 @@
 annotated-types==0.7.0
-anyio==4.9.0
+anyio==4.11.0
 APScheduler==3.11.0
 beautifulsoup4==4.13.3
 blinker==1.9.0
@@ -14,10 +14,10 @@ flask-cors==5.0.1
 Flask-Gunicorn==0.1.1
 frozendict==2.4.6
 gunicorn==23.0.0
-h11==0.14.0
-httpcore==1.0.7
+h11==0.16.0
+httpcore==1.0.9
 httpx==0.28.1
-idna==3.10
+idna>=3.18,<4
 itsdangerous==2.2.0
 Jinja2==3.1.6
 jiter==0.9.0
@@ -31,8 +31,7 @@ peewee==3.17.9
 platformdirs==4.3.7
 praw==7.8.1
 prawcore==2.4.0
-pydantic==2.10.6
-pydantic_core==2.27.2
+pydantic==2.12.5
 python-dateutil==2.9.0.post0
 python-dotenv==1.0.1
 pytz==2025.1
@@ -42,11 +41,13 @@ six==1.17.0
 sniffio==1.3.1
 soupsieve==2.6
 tqdm==4.67.1
-typing_extensions==4.12.2
+typing_extensions==4.15.0
 tzdata==2025.2
 tzlocal==5.3.1
 update-checker==0.18.0
+upstash-blob==0.2.1
 urllib3==2.3.0
+vercel-schedules==0.1.5
 vaderSentiment==3.3.2
 websocket-client==1.8.0
 Werkzeug==3.1.3

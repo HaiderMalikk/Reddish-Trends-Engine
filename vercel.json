@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "analysis": {
+      "root": ".",
+      "entrypoint": "scheduled_jobs",
+      "runtime": "python"
+    }
+  }
+}

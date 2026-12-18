@@ -1,18 +1,16 @@
 """
 This module sets up a Flask web server that provides endpoints for stock market sentiment analysis.
 It integrates with various analysis functions to perform general and specific stock analyses,
-caches the results, and schedules periodic updates using APScheduler.
+caches the results, and provides analysis functions for scheduled updates.
 Key functionalities include:
 - Performing general stock market sentiment analysis based on subreddit data.
 - Performing specific stock analysis based on user-defined parameters.
 - Caching analysis results to improve performance and reduce redundant computations.
 - Providing endpoints for retrieving cached analysis or triggering fresh analyses.
-- Scheduling periodic analysis updates to keep the cache up-to-date.
 - Handling customizable analysis requests via a playground endpoint.
 Modules and libraries used:
 - Flask: For creating the web server and handling HTTP requests.
 - Flask-CORS: For enabling Cross-Origin Resource Sharing.
-- APScheduler: For scheduling periodic tasks.
 - Various custom modules (market_sentiment_analysis, data_processing, gpt_processing) for performing the actual analysis.
 Endpoints:
 - /api/home: Handles GET and POST requests for general analysis of stock data.
@@ -24,12 +22,9 @@ from flask_cors import CORS
 from market_sentiment_analysis import run_general_analysis, run_specific_stock_analysis
 from data_processing import get_top_stock, get_worst_stock, get_rising_stock
 from gpt_processing import analyze_stock_data_with_gpt
-from apscheduler.schedulers.background import BackgroundScheduler
-import atexit
 import json
 import os
 from datetime import datetime
-import pytz
 
 app = Flask(__name__)
 CORS(app, origins=["https://www.reddishtrends.com"], supports_credentials=True) # support credentials for cookies 
@@ -54,16 +49,31 @@ cached_analysis = None
 CACHE_FILE = "cached_analysis.json"
 
 def load_cached_analysis():
-    """Load cached analysis from file if it exists"""
+    """Load the shared analysis or the local cache when developing."""
     global cached_analysis
-    if os.path.exists(CACHE_FILE):
+    if os.environ.get("UPSTASH_BLOB_TOKEN"):
+        from upstash_blob import BlobError, Bucket
+
         try:
-            with open(CACHE_FILE, "r") as f:
+            with Bucket.from_env() as bucket:
+                return bucket.get(CACHE_FILE).json()
+        except BlobError as error:
+            if error.code != "not_found":
+                raise
+            return None
+    elif os.environ.get("VERCEL"):
+        raise RuntimeError("UPSTASH_BLOB_TOKEN is required on Vercel")
+    elif os.path.exists(CACHE_FILE):
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 cached_analysis = json.load(f)
                 print(f"Loaded cached analysis from {CACHE_FILE}")
         except Exception as e:
             print(f"Error loading cached analysis: {e}")
             cached_analysis = None
+    else:
+        cached_analysis = None
+    return cached_analysis
 
 
 def is_cache_outdated():
@@ -86,15 +96,25 @@ def is_cache_outdated():
 
 
 def save_cached_analysis(analysis_data):
-    """Save analysis data to cache file"""
+    """Save analysis data to shared storage or a local cache file."""
     global cached_analysis
-    cached_analysis = analysis_data
-    try:
-        with open(CACHE_FILE, "w") as f:
+    if os.environ.get("UPSTASH_BLOB_TOKEN"):
+        from upstash_blob import Bucket
+
+        with Bucket.from_env() as bucket:
+            bucket.put(
+                CACHE_FILE,
+                json.dumps(analysis_data),
+                content_type="application/json",
+                cache="no-store",
+            )
+    elif os.environ.get("VERCEL"):
+        raise RuntimeError("UPSTASH_BLOB_TOKEN is required on Vercel")
+    else:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(analysis_data, f)
-            print(f"Saved cached analysis to {CACHE_FILE}")
-    except Exception as e:
-        print(f"Error saving cached analysis: {e}")
+    cached_analysis = analysis_data
+    print(f"Saved cached analysis to {CACHE_FILE}")
 
 
 def perform_general_analysis():
@@ -216,15 +236,6 @@ def perform_general_analysis():
 
     print("General analysis completed and cached")
     return response_data
-
-
-def scheduled_analysis():
-    """Function to be called by scheduler"""
-    try:
-        perform_general_analysis()
-        print(f"Scheduled analysis completed at {datetime.now()}")
-    except Exception as e:
-        print(f"Error in scheduled analysis: {e}")
 
 
 def perform_playground_general_analysis(parameters):
@@ -361,6 +372,12 @@ def get_analysis():
         request_type = data["request"]["type"]
 
         if request_type == "getgeneralanalysis":
+            analysis = load_cached_analysis()
+            if os.environ.get("UPSTASH_BLOB_TOKEN") or os.environ.get("VERCEL"):
+                if analysis:
+                    return jsonify(analysis)
+                return jsonify({"error": "Analysis is not available yet"}), 503
+
             # Check if cache is outdated
             if cached_analysis and not is_cache_outdated():
                 print("Returning cached analysis")
@@ -376,9 +393,6 @@ def get_analysis():
             # Perform fresh analysis and update the cache for all users
             print("Performing fresh analysis as requested by user")
             analysis_result = perform_general_analysis()
-            # The perform_general_analysis function already saves to cache,
-            # but we'll set it explicitly here as well for clarity
-            save_cached_analysis(analysis_result)
             print("Analysis redone and cache updated for all users")
             return jsonify(analysis_result)
 
@@ -390,80 +404,6 @@ def get_analysis():
             }
         )
 
-
-def startup_cache_update():
-    """Check if the cache is outdated on server startup and update if needed"""
-    print("Checking if cache needs updating on startup...")
-    if is_cache_outdated():
-        print("Cache is outdated or missing, performing fresh analysis on startup")
-        perform_general_analysis()
-    else:
-        print("Cache is still valid, no need for immediate update")
-
-
-""" 
-- Cron job
-- The application uses APScheduler to schedule periodic tasks.
-- Two types of jobs are scheduled: a daily cron job and an interval job as a fallback.
-1. Daily Cron Job:
-    - Function: `scheduled_analysis`
-    - Trigger: Cron
-    - Schedule: Every day at 12:00 PM (noon) Eastern Time
-    - Timezone: US/Eastern
-    - Purpose: To perform a general stock market sentiment analysis and update the cache with the latest results.
-2. Interval Job (Fallback):
-    - Function: `scheduled_analysis`
-    - Trigger: Interval
-    - Schedule: Every 24 hours
-    - Purpose: To ensure that the analysis runs at least once every 24 hours, acting as a fallback in case the server restarts and misses the cron job.
-3. Startup Cache Update:
-    - Function: `startup_cache_update`
-    - Trigger: Date
-    - Schedule: Runs immediately on server startup
-    - Purpose: To check if the cache is outdated on server startup and perform a fresh analysis if needed.
-Additional Details:
-- The scheduler is initialized with `daemon=True` to ensure it runs in the background.
-- The scheduler is started with `scheduler.start()`.
-- The scheduler is shut down gracefully when the application exits using `atexit.register(lambda: scheduler.shutdown())`.
-"""
-
-# Initialize scheduler with more reliable approach
-scheduler = BackgroundScheduler(daemon=True)
-# Run every day at 12:00 PM (noon) Eastern Time
-scheduler.add_job(
-    func=scheduled_analysis,
-    trigger="cron",
-    hour=12,
-    minute=00,
-    timezone=pytz.timezone("US/Eastern"),
-)
-
-# Also add an interval job as a fallback to ensure analysis runs at least once every 24 hours
-# This helps when the server restarts and might have missed the cron job
-scheduler.add_job(
-    func=scheduled_analysis,
-    trigger="interval",
-    hours=24,
-)
-
-# on startup check if cache is outdated
-scheduler.add_job(
-    func=startup_cache_update,
-    trigger="date",
-    run_date=datetime.now(),  # Explicitly set to run immediately
-)
-
-# Load any existing cached analysis on startup
-load_cached_analysis()
-
-# Run startup check immediately rather than relying on scheduler
-startup_cache_update()
-
-# Start the scheduler
-scheduler.start()
-
-# Shut down the scheduler when exiting the app
-atexit.register(lambda: scheduler.shutdown())
 
 # this is the main function that runs the app
 if __name__ == "__main__":
