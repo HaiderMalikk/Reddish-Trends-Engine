@@ -25,6 +25,7 @@ from gpt_processing import analyze_stock_data_with_gpt
 import json
 import os
 from datetime import datetime
+import httpx
 
 app = Flask(__name__)
 CORS(app, origins=["https://www.reddishtrends.com"], supports_credentials=True) # support credentials for cookies 
@@ -44,77 +45,41 @@ def check_origin():
     if referer and "reddishtrends.com" not in referer:
         return jsonify({"error": "Forbidden"}), 403
 
-# Global variable to store the cached analysis results
-cached_analysis = None
-CACHE_FILE = "cached_analysis.json"
+BLOB_KEY = "cached_analysis.json"
 
 def load_cached_analysis():
-    """Load the shared analysis or the local cache when developing."""
-    global cached_analysis
+    """Load the latest shared analysis from Blob."""
     if os.environ.get("UPSTASH_BLOB_TOKEN"):
         from upstash_blob import BlobError, Bucket
 
         try:
             with Bucket.from_env() as bucket:
-                return bucket.get(CACHE_FILE).json()
-        except BlobError as error:
-            if error.code != "not_found":
-                raise
-            return None
-    elif os.environ.get("VERCEL"):
-        raise RuntimeError("UPSTASH_BLOB_TOKEN is required on Vercel")
-    elif os.path.exists(CACHE_FILE):
-        try:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                cached_analysis = json.load(f)
-                print(f"Loaded cached analysis from {CACHE_FILE}")
-        except Exception as e:
-            print(f"Error loading cached analysis: {e}")
-            cached_analysis = None
+                analysis = bucket.get(BLOB_KEY).json()
+            if isinstance(analysis, dict) and isinstance(analysis.get("response"), dict):
+                return analysis
+            print("Invalid analysis in Blob")
+        except (BlobError, httpx.HTTPError, OSError, ValueError) as error:
+            print(f"Unable to read Blob ({type(error).__name__})")
     else:
-        cached_analysis = None
-    return cached_analysis
-
-
-def is_cache_outdated():
-    """Check if cached analysis is outdated (more than 24 hours old)"""
-    if not cached_analysis or "last_updated" not in cached_analysis:
-        return True
-
-    try:
-        last_updated = datetime.strptime(
-            cached_analysis["last_updated"], "%Y-%m-%d %H:%M:%S"
-        )
-        current_time = datetime.now()
-        diff = current_time - last_updated
-
-        # Return True if more than 24 hours have passed
-        return diff.total_seconds() > 24 * 60 * 60
-    except Exception as e:
-        print(f"Error checking cache age: {e}")
-        return True
+        print("UPSTASH_BLOB_TOKEN is required to load analysis")
+    return None
 
 
 def save_cached_analysis(analysis_data):
-    """Save analysis data to shared storage or a local cache file."""
-    global cached_analysis
+    """Save analysis data to shared Blob storage."""
     if os.environ.get("UPSTASH_BLOB_TOKEN"):
         from upstash_blob import Bucket
 
         with Bucket.from_env() as bucket:
             bucket.put(
-                CACHE_FILE,
+                BLOB_KEY,
                 json.dumps(analysis_data),
                 content_type="application/json",
                 cache="no-store",
             )
-    elif os.environ.get("VERCEL"):
-        raise RuntimeError("UPSTASH_BLOB_TOKEN is required on Vercel")
     else:
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(analysis_data, f)
-    cached_analysis = analysis_data
-    print(f"Saved cached analysis to {CACHE_FILE}")
+        raise RuntimeError("UPSTASH_BLOB_TOKEN is required to save analysis")
+    print(f"Saved cached analysis to Blob object {BLOB_KEY}")
 
 
 def perform_general_analysis():
@@ -357,14 +322,12 @@ def get_analysis():
     Endpoint to handle GET and POST requests for general analysis of stock data.
 
     POST requests:
-    - "getgeneralanalysis": Returns the cached analysis if available, otherwise performs a fresh analysis.
+    - "getgeneralanalysis": Returns the shared analysis from Blob.
     - "redogeneralanalysis": Performs a fresh analysis and updates the cache for all users.
 
     GET requests:
     - Returns a default response with a message indicating that this endpoint supports POST requests for processing data.
     """
-    global cached_analysis
-
     if request.method == "POST":
         data = request.get_json()
         print("data received=", data)
@@ -373,21 +336,9 @@ def get_analysis():
 
         if request_type == "getgeneralanalysis":
             analysis = load_cached_analysis()
-            if os.environ.get("UPSTASH_BLOB_TOKEN") or os.environ.get("VERCEL"):
-                if analysis:
-                    return jsonify(analysis)
-                return jsonify({"error": "Analysis is not available yet"}), 503
-
-            # Check if cache is outdated
-            if cached_analysis and not is_cache_outdated():
-                print("Returning cached analysis")
-                return jsonify(cached_analysis)
-            else:
-                if not cached_analysis:
-                    print("No cached analysis available, performing fresh analysis")
-                else:
-                    print("Cached analysis is outdated, performing fresh analysis")
-                return jsonify(perform_general_analysis())
+            if analysis:
+                return jsonify(analysis)
+            return jsonify({"error": "Analysis is not available yet"}), 503
 
         elif request_type == "redogeneralanalysis":
             # Perform fresh analysis and update the cache for all users

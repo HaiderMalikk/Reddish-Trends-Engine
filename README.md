@@ -66,7 +66,7 @@ API endpoints (main.py)
 - POST /api/home
   - request.type == "getgeneralanalysis"
     - Returns the latest shared Blob result, even if it is older than 24 hours.
-    - Returns 503 if no analysis has been stored yet.
+    - Returns 503 if Blob is unavailable, not configured, or contains no valid result.
   - request.type == "redogeneralanalysis"
     - Force a fresh analysis and update the cache.
 - POST /api/playground
@@ -90,13 +90,20 @@ Scheduler & caching
 - The scheduler writes `cached_analysis.json` to the bucket, and each home request
   reads it from there. A failed refresh leaves the previous result available.
   Every request uses a Blob read, which counts toward the bucket's quota.
-- After deploying, use Run Schedule to create the first result. Until it succeeds,
-  home requests return 503. Check the execution logs if the job fails.
+- After deploying, use Run Schedule to create the first Blob result. Check the
+  execution logs if the job fails.
 - For local development, set `UPSTASH_BLOB_TOKEN` in the environment or `.env` to
-  use the bucket. Without it, the app uses the local `cached_analysis.json` file.
+  read or update the bucket. There is no local file fallback.
 - Vercel uses Python 3.12; local development requires Python 3.11 or newer for
   `vercel-schedules`.
 - Cached responses include "last_updated" timestamp.
+
+Run the analysis manually with the Reddit, OpenAI, and Blob credentials configured:
+```bash
+python -c 'from main import perform_general_analysis; perform_general_analysis()'
+```
+This writes to the configured Blob bucket. Alternatively, select Run Schedule in
+Vercel. Normal home requests do not start a refresh when the result is stale.
 
 Quick examples
 
