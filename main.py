@@ -22,6 +22,7 @@ from flask_cors import CORS
 from market_sentiment_analysis import run_general_analysis, run_specific_stock_analysis
 from data_processing import get_top_stock, get_worst_stock, get_rising_stock
 from gpt_processing import analyze_stock_data_with_gpt
+from analysis_validation import validate_analysis_data
 import json
 import os
 from datetime import datetime
@@ -46,31 +47,91 @@ def check_origin():
         return jsonify({"error": "Forbidden"}), 403
 
 BLOB_KEY = "cached_analysis.json"
+LAST_GOOD_BLOB_KEY = "last_good_analysis.json"
+
+
+def _read_analysis(bucket, key):
+    """Return the raw Blob analysis, or None when the object cannot be read."""
+    from upstash_blob import BlobError
+
+    try:
+        return bucket.get(key).json()
+    except (BlobError, httpx.HTTPError, OSError, ValueError) as error:
+        print(f"Unable to read Blob object {key} ({type(error).__name__})")
+        return None
+
+
+def _validate_blob_analysis(analysis, key, allow_missing_market_data=False):
+    if analysis is None:
+        return None
+    try:
+        validated_analysis = validate_analysis_data(
+            analysis, allow_missing_market_data=allow_missing_market_data
+        )
+        validation_status = (
+            "structurally valid degraded candidate"
+            if allow_missing_market_data
+            else "validated analysis"
+        )
+        print(
+            f"Loaded {validation_status} from {key} "
+            f"(last_updated={validated_analysis['last_updated']})"
+        )
+        return validated_analysis
+    except ValueError as error:
+        print(f"Invalid analysis in Blob object {key}: {error}")
+        return None
+
 
 def load_cached_analysis():
-    """Load the latest shared analysis from Blob."""
+    """Load a valid analysis, or a clearly marked degraded cache as a last resort."""
     if os.environ.get("UPSTASH_BLOB_TOKEN"):
         from upstash_blob import BlobError, Bucket
 
         try:
             with Bucket.from_env() as bucket:
-                analysis = bucket.get(BLOB_KEY).json()
-            if isinstance(analysis, dict) and isinstance(analysis.get("response"), dict):
-                return analysis
-            print("Invalid analysis in Blob")
+                raw_analysis = _read_analysis(bucket, BLOB_KEY)
+                analysis = _validate_blob_analysis(raw_analysis, BLOB_KEY)
+                if analysis is not None:
+                    return analysis
+                print("Trying last-known-good analysis in Blob")
+                last_good = _read_analysis(bucket, LAST_GOOD_BLOB_KEY)
+                analysis = _validate_blob_analysis(last_good, LAST_GOOD_BLOB_KEY)
+                if analysis is not None:
+                    return analysis
+
+                degraded_analysis = _validate_blob_analysis(
+                    raw_analysis, BLOB_KEY, allow_missing_market_data=True
+                )
+                if degraded_analysis is not None:
+                    print(
+                        "No valid last-good analysis exists; serving cached analysis "
+                        "as degraded fallback"
+                    )
+                    degraded_analysis = dict(degraded_analysis)
+                    degraded_analysis["analysis_status"] = "degraded_fallback"
+                    return degraded_analysis
+                return None
         except (BlobError, httpx.HTTPError, OSError, ValueError) as error:
-            print(f"Unable to read Blob ({type(error).__name__})")
+            print(f"Unable to access Blob ({type(error).__name__})")
     else:
         print("UPSTASH_BLOB_TOKEN is required to load analysis")
     return None
 
 
 def save_cached_analysis(analysis_data):
-    """Save analysis data to shared Blob storage."""
+    """Save a validated analysis and its last-known-good copy to shared Blob storage."""
+    validate_analysis_data(analysis_data)
     if os.environ.get("UPSTASH_BLOB_TOKEN"):
         from upstash_blob import Bucket
 
         with Bucket.from_env() as bucket:
+            bucket.put(
+                LAST_GOOD_BLOB_KEY,
+                json.dumps(analysis_data),
+                content_type="application/json",
+                cache="no-store",
+            )
             bucket.put(
                 BLOB_KEY,
                 json.dumps(analysis_data),
@@ -79,12 +140,11 @@ def save_cached_analysis(analysis_data):
             )
     else:
         raise RuntimeError("UPSTASH_BLOB_TOKEN is required to save analysis")
-    print(f"Saved cached analysis to Blob object {BLOB_KEY}")
+    print(f"Saved validated analysis to Blob objects {BLOB_KEY} and {LAST_GOOD_BLOB_KEY}")
 
 
-def perform_general_analysis():
-    """Perform the general analysis and return the processed data"""
-    print(f"Starting scheduled general analysis at {datetime.now()}")
+def _create_general_analysis():
+    """Build the general analysis without writing it to the shared cache."""
     subreddits = ["wallstreetbets", "stocks", "stockmarket"]
 
     # Run the general analysis
@@ -113,13 +173,15 @@ def perform_general_analysis():
     )
 
     # Prepare the response data
-    response_data = {"response": {}}
+    response = {}
 
     # Handle top stock data
     if not top_stock:
-        response_data["response"]["Top_Stock"] = "None"
+        response["Top_Stock"] = "None"
     else:
-        response_data["response"]["Top_Stock"] = {
+        if top_gpt_analysis is None:
+            raise ValueError("Top_Stock GPT analysis is missing")
+        response["Top_Stock"] = {
             "symbol": top_stock["symbol"],
             "company_name": top_stock["company_name"],
             "count": top_stock["count"],
@@ -143,9 +205,11 @@ def perform_general_analysis():
 
     # Handle worst stock data
     if not worst_stock:
-        response_data["response"]["Worst_Stock"] = "None"
+        response["Worst_Stock"] = "None"
     else:
-        response_data["response"]["Worst_Stock"] = {
+        if worst_gpt_analysis is None:
+            raise ValueError("Worst_Stock GPT analysis is missing")
+        response["Worst_Stock"] = {
             "symbol": worst_stock["symbol"],
             "company_name": worst_stock["company_name"],
             "count": worst_stock["count"],
@@ -169,9 +233,11 @@ def perform_general_analysis():
 
     # Handle rising stock data
     if not rising_stock:
-        response_data["response"]["Rising_Stock"] = "None"
+        response["Rising_Stock"] = "None"
     else:
-        response_data["response"]["Rising_Stock"] = {
+        if rising_gpt_analysis is None:
+            raise ValueError("Rising_Stock GPT analysis is missing")
+        response["Rising_Stock"] = {
             "symbol": rising_stock["symbol"],
             "company_name": rising_stock["company_name"],
             "count": rising_stock["count"],
@@ -194,11 +260,30 @@ def perform_general_analysis():
         }
 
     # Add timestamp to the response
-    response_data["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "response": response,
+        "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
 
-    # Save the data to cache
+
+def perform_general_analysis():
+    """Perform general analysis, preserving the previous result if the new one is invalid."""
+    print(f"Starting scheduled general analysis at {datetime.now()}")
+    try:
+        response_data = _create_general_analysis()
+        validate_analysis_data(response_data)
+    except (KeyError, TypeError, ValueError, IndexError) as error:
+        print(f"Fresh analysis was invalid ({type(error).__name__}): {error}")
+        previous_analysis = load_cached_analysis()
+        if previous_analysis is not None:
+            if previous_analysis.get("analysis_status") == "degraded_fallback":
+                print("Returning degraded cached analysis; invalid result was not cached")
+            else:
+                print("Returning the last valid analysis; invalid result was not cached")
+            return previous_analysis
+        raise
+
     save_cached_analysis(response_data)
-
     print("General analysis completed and cached")
     return response_data
 

@@ -47,6 +47,10 @@ Reddit fetching & preprocessing (implementation notes)
 
 Market enrichment (market_analysis.py)
 - Uses yfinance to download historical data for requested period (1d, 5d, 1mo, 3mo, 6mo, 1y, etc).
+- Serializes market-data fetches, spaces uncached requests, disables yfinance's
+  internal download threading, and reuses successful symbol/period results for
+  five minutes. This reduces duplicate and burst requests, but does not remove
+  Yahoo Finance's external rate limits.
 - Computes:
   - current price, high, low
   - absolute change and percentage change vs period-open
@@ -87,8 +91,14 @@ Scheduler & caching
 - Set `UPSTASH_BLOB_TOKEN` to the bucket token in Vercel's Production environment
   before deploying. Keep the token secret and never commit it. The SDK supports
   public or private buckets; a private bucket is recommended.
-- The scheduler writes `cached_analysis.json` to the bucket, and each home request
-  reads it from there. A failed refresh leaves the previous result available.
+- The scheduler writes validated results to `cached_analysis.json` and
+  `last_good_analysis.json`. Refreshes with missing fields or unusable market
+  values return the last valid analysis without overwriting either object.
+  Home requests validate the latest object and fall back to the last-known-good
+  object if it is missing or invalid. If neither object is valid, a
+  structurally complete current cache can be served as a degraded fallback
+  (marked with `analysis_status: "degraded_fallback"`); it is never promoted to
+  last-known-good.
   Every request uses a Blob read, which counts toward the bucket's quota.
 - After deploying, use Run Schedule to create the first Blob result. Check the
   execution logs if the job fails.

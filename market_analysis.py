@@ -14,7 +14,22 @@ Functions:
 - merge_stock_data(reddit_analysis, stock_period): Merges Reddit sentiment analysis with stock data using yfinance.
 """
 
+import threading
+import time
+
 import yfinance as yf
+
+
+_STOCK_DATA_CACHE_TTL_SECONDS = 300
+_MIN_YFINANCE_REQUEST_INTERVAL_SECONDS = 0.5
+_stock_data_cache = {}
+_stock_data_lock = threading.Lock()
+_last_yfinance_request_at = 0.0
+
+
+def _is_rate_limit_error(error):
+    error_text = f"{type(error).__name__} {error}".lower()
+    return "rate limit" in error_text or "too many requests" in error_text
 
 
 def calculate_percentage_change(current_price, previous_price):
@@ -202,34 +217,66 @@ def get_stock_data(symbol: str, stock_period: str) -> dict:
         dict A dictionary containing the current price, daily high, daily low, price change, and RSI value.
         If unable to fetch data, returns an error message.
     """
-    try:
-        # Fetch stock data using yfinance
-        data = yf.download(symbol, period=stock_period, progress=False)
+    global _last_yfinance_request_at
+    cache_key = (symbol.upper(), stock_period)
 
-        # If the data length is less than 2, we cannot calculate percentage change
-        if data.empty or len(data) < 2:
-            return {
-                "error": f"${symbol}: possibly delisted; no price data found (period={stock_period})"
-            }
+    with _stock_data_lock:
+        cached = _stock_data_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < _STOCK_DATA_CACHE_TTL_SECONDS:
+            print(f"Using cached yfinance data for {symbol} ({stock_period})")
+            return cached[1].copy()
 
-        # get company name from the symbol
-        company = yf.Ticker(symbol)
-        company_name = company.info["longName"]
+        try:
+            wait = _MIN_YFINANCE_REQUEST_INTERVAL_SECONDS - (
+                time.monotonic() - _last_yfinance_request_at
+            )
+            if wait > 0:
+                time.sleep(wait)
+            _last_yfinance_request_at = time.monotonic()
 
-        # Call the appropriate analysis function based on the period
-        if stock_period == "1d":
-            return daily_analysis(data, company_name)
-        elif stock_period == "5d":
-            return short_period_analysis(data, company_name)
-        elif stock_period == "1mo":
-            return monthly_analysis(data, company_name)
-        else:  # 3mo, 6mo, 1y, 2y, 5y, 10y, ytd, max
-            return long_period_analysis(data, company_name)
+            for attempt in range(3):
+                try:
+                    data = yf.download(
+                        symbol, period=stock_period, progress=False, threads=False
+                    )
+                    if data is None or data.empty or len(data) < 2:
+                        error_msg = (
+                            f"${symbol}: no price data found (period={stock_period})"
+                        )
+                        print(f"yfinance returned no usable data: {error_msg}")
+                        return {"error": error_msg}
 
-    except Exception as e:
-        error_msg = f"${symbol}: possibly delisted; part of or all data missing (period={stock_period}). Error: {str(e)}"
-        print(error_msg)
-        return {"error": error_msg}
+                    company = yf.Ticker(symbol)
+                    company_name = company.info["longName"]
+
+                    if stock_period == "1d":
+                        result = daily_analysis(data, company_name)
+                    elif stock_period == "5d":
+                        result = short_period_analysis(data, company_name)
+                    elif stock_period == "1mo":
+                        result = monthly_analysis(data, company_name)
+                    else:
+                        result = long_period_analysis(data, company_name)
+
+                    _stock_data_cache[cache_key] = (time.monotonic(), result.copy())
+                    return result
+                except Exception as error:
+                    if not _is_rate_limit_error(error) or attempt == 2:
+                        raise
+                    delay = 2**attempt
+                    print(
+                        f"Yahoo Finance rate limit for {symbol}; retrying in {delay}s "
+                        f"(attempt {attempt + 2}/3)"
+                    )
+                    time.sleep(delay)
+            raise RuntimeError("Yahoo Finance retry loop ended unexpectedly")
+        except Exception as error:
+            error_msg = (
+                f"${symbol}: possibly delisted; part of or all data missing "
+                f"(period={stock_period}). Error: {error}"
+            )
+            print(f"yfinance request failed for {symbol} ({stock_period}): {error_msg}")
+            return {"error": error_msg}
 
 
 def merge_stock_data(reddit_analysis: dict, stock_period: str) -> dict:
