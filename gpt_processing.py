@@ -44,7 +44,7 @@ def analyze_stock_data_with_gpt(stock_data):
     """
     print("🤖 Analyzing Stock Data with GPT")
     response = client.chat.completions.create(
-        model="gpt-6-luna",  # cheap model because 🚫💰 (gpt-4o-mini retires 14 Jan 2027)
+        model="gpt-6-luna",  # migrated from 4o mini
         messages=[
             {
                 "role": "system",
@@ -72,7 +72,7 @@ def analyze_stock_data_with_gpt(stock_data):
                 "content": f"Here is the stock data in JSON format: {json.dumps(stock_data)}. Please analyze it and return a response in JSON format. NOTE: you have only 300 tokens to respond make sure you fit in the limit go under if you need to.",
             },
         ],
-        reasoning_effort="none",  # Luna reasons by default; "none" keeps cheapest, mini-like behaviour (and allows temperature)
+        reasoning_effort="low",  # cheap 
         temperature=0.3,  # low temp for factual response
         max_completion_tokens=300,  # 300 words max (Luna rejects max_tokens)
         frequency_penalty=0.2,  # less repetition
