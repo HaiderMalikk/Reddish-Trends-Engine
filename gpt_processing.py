@@ -44,7 +44,7 @@ def analyze_stock_data_with_gpt(stock_data):
     """
     print("🤖 Analyzing Stock Data with GPT")
     response = client.chat.completions.create(
-        model="gpt-4o-mini",  # cheap model because 🚫💰
+        model="gpt-6-luna",  # migrated from 4o mini
         messages=[
             {
                 "role": "system",
@@ -72,8 +72,9 @@ def analyze_stock_data_with_gpt(stock_data):
                 "content": f"Here is the stock data in JSON format: {json.dumps(stock_data)}. Please analyze it and return a response in JSON format. NOTE: you have only 300 tokens to respond make sure you fit in the limit go under if you need to.",
             },
         ],
+        reasoning_effort="low",  # cheap 
         temperature=0.3,  # low temp for factual response
-        max_tokens=300,  # 300 words max
+        max_completion_tokens=300,  # 300 words max (Luna rejects max_tokens)
         frequency_penalty=0.2,  # less repetition
         presence_penalty=0.3,  # less repetition
         response_format={"type": "json_object"},  # return JSON format
